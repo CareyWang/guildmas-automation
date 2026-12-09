@@ -1,0 +1,83 @@
+name: Naughty or Nice (Guildmas)
+
+on:
+  schedule:
+    - cron: "0 14 * * *" # nightly, 14:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo to audit (CareyWang/sub-web)
+        uses: actions/checkout@v4
+        with:
+          repository: CareyWang/sub-web
+          path: sub-web
+          fetch-depth: 0
+
+      - name: Install Droid CLI
+        run: |
+          curl -fsSL https://app.factory.ai/cli | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Configure BYOK custom model
+        env:
+          FACTORY_CUSTOM_API_KEY: ${{ secrets.FACTORY_CUSTOM_API_KEY }}
+        run: |
+          mkdir -p ~/.factory
+          cat > ~/.factory/settings.json <<'JSON'
+          {
+            "customModels": [
+              {
+                "model": "gpt-6.2-sol",
+                "displayName": "GPT-6.2 Sol",
+                "baseUrl": "https://957579.xyz/v1",
+                "apiKey": "${FACTORY_CUSTOM_API_KEY}",
+                "provider": "generic-chat-completion-api",
+                "maxOutputTokens": 16384
+              }
+            ]
+          }
+          JSON
+          droid exec --help | grep -A3 "Custom Models" || true
+
+      - name: Gather facts for the report
+        run: |
+          cd sub-web
+          {
+            echo "## package.json"; cat package.json
+            echo; echo "## TODO/FIXME"; (grep -rnE "TODO|FIXME|XXX" src tests e2e README.md 2>/dev/null || echo "none")
+            echo; echo "## recent commits"; git log --since="30 days ago" --format='%h %ad %s' --date=short | head -20
+            echo; echo "## outdated check (npm view latest)"
+            for p in $(node -e 'const p=require("./package.json");console.log(Object.keys({...p.dependencies,...p.devDependencies}).join(" "))'); do
+              echo "$p $(node -e 'const p=require("./package.json");const d={...p.dependencies,...p.devDependencies};console.log(d[process.argv[1]])' "$p") -> $(npm view "$p" version 2>/dev/null)"
+            done
+            echo; echo "## open pull requests"
+            curl -fsS -H "Authorization: Bearer ${{ github.token }}" "https://api.github.com/repos/CareyWang/sub-web/pulls?state=open&per_page=20" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const p of JSON.parse(s))console.log("#"+p.number,p.created_at.slice(0,10),p.title)})'
+            echo; echo "## open issues"
+            curl -fsS -H "Authorization: Bearer ${{ github.token }}" "https://api.github.com/repos/CareyWang/sub-web/issues?state=open&per_page=30" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const p of JSON.parse(s).filter(x=>!x.pull_request))console.log("#"+p.number,p.created_at.slice(0,10),p.title)})'
+          } > facts.md
+          wc -l facts.md
+
+      - name: Droid writes the naughty-or-nice report
+        env:
+          FACTORY_CUSTOM_API_KEY: ${{ secrets.FACTORY_CUSTOM_API_KEY }}
+        run: |
+          droid exec -m "custom:GPT-6.2-Sol-0" --cwd sub-web --auto low \
+            "Read facts.md. Write a short, festive 'Naughty or Nice' health report about this repo to ../report.md in Markdown: a NICE list (healthy things), a NAUGHTY list (stale dependencies, TODOs, old open PRs/issues) and a final verdict. Be factual, only use facts from facts.md, max 40 lines. Only read files and write ../report.md."
+          test -s report.md
+
+      - name: Publish job summary
+        run: cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: naughty-or-nice-report
+          path: |
+            report.md
+            sub-web/facts.md
